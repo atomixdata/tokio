@@ -343,7 +343,7 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// [`tokio-console`]: https://github.com/tokio-rs/console
     /// [unstable feature]: crate#unstable-features
-    #[cfg(not(all(loom, test)))]
+    #[cfg(not(loom))]
     pub const fn const_new(value: T) -> RwLock<T>
     where
         T: Sized,
@@ -371,7 +371,7 @@ impl<T: ?Sized> RwLock<T> {
     /// # Panics
     ///
     /// Panics if `max_reads` is `0` or is bigger than `u32::MAX >> 3`.
-    #[cfg(not(all(loom, test)))]
+    #[cfg(not(loom))]
     pub const fn const_with_max_readers(value: T, max_reads: u32) -> RwLock<T>
     where
         T: Sized,
