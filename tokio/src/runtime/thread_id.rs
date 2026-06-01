@@ -7,12 +7,12 @@ impl ThreadId {
     pub(crate) fn next() -> Self {
         use crate::loom::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-        #[cfg(all(test, loom))]
+        #[cfg(loom)]
         crate::loom::lazy_static! {
             static ref NEXT_ID: AtomicU64 = AtomicU64::new(0);
         }
 
-        #[cfg(not(all(test, loom)))]
+        #[cfg(not(loom))]
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
         let mut last = NEXT_ID.load(Relaxed);
