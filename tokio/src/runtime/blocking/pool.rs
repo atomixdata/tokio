@@ -8,6 +8,57 @@ use crate::runtime::builder::ThreadNameFn;
 use crate::runtime::task::{self, JoinHandle};
 use crate::runtime::{Builder, Callback, Handle, BOX_FUTURE_THRESHOLD};
 use crate::util::metric_atomics::MetricAtomicUsize;
+
+// ---- latency-spike instrumentation (atomix) ----
+// Times waits on and holds of the pool's shared mutex, logging outliers
+// over 1ms to stderr with the branch taken, capped so a convoy cannot
+// flood the log. Two Instant reads per acquisition otherwise.
+#[cfg(not(loom))]
+mod lock_instr {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    const MAX_LINES: usize = 20_000;
+    const SLOW_US: u128 = 1_000;
+
+    pub(super) struct Timed {
+        start: Instant,
+        acquired: Option<Instant>,
+    }
+
+    impl Timed {
+        pub(super) fn start() -> Self {
+            Timed {
+                start: Instant::now(),
+                acquired: None,
+            }
+        }
+
+        pub(super) fn acquired(&mut self) {
+            self.acquired = Some(Instant::now());
+        }
+
+        /// Call after the guard is dropped.
+        pub(super) fn finish(self, role: &str) {
+            let Some(acq) = self.acquired else { return };
+            let wait = acq.duration_since(self.start).as_micros();
+            let hold = acq.elapsed().as_micros();
+            if (wait > SLOW_US || hold > SLOW_US)
+                && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES
+            {
+                eprintln!("SPAWNER-LOCK role={role} wait_us={wait} hold_us={hold}");
+            }
+        }
+    }
+
+    pub(super) fn log_wait(role: &str, start: Instant) {
+        let wait = start.elapsed().as_micros();
+        if wait > SLOW_US && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
+            eprintln!("SPAWNER-LOCK role={role} wait_us={wait} hold_us=0");
+        }
+    }
+}
 use crate::util::trace::{blocking_task, SpawnMeta};
 
 use std::collections::{HashMap, VecDeque};
@@ -391,7 +442,13 @@ impl Spawner {
     }
 
     fn spawn_task(&self, task: Task, rt: &Handle) -> Result<(), SpawnError> {
+        #[cfg(not(loom))]
+        let mut _lock_timed = lock_instr::Timed::start();
         let mut shared = self.inner.shared.lock();
+        #[cfg(not(loom))]
+        _lock_timed.acquired();
+        #[cfg(not(loom))]
+        let mut _lock_role = "queued_notify";
 
         if shared.shutdown {
             // Shutdown the task: it's fine to shutdown this task (even if
@@ -411,7 +468,15 @@ impl Spawner {
 
             if self.inner.metrics.num_threads() == self.inner.thread_cap {
                 // At max number of threads
+                #[cfg(not(loom))]
+                {
+                    _lock_role = "queued_at_cap";
+                }
             } else {
+                #[cfg(not(loom))]
+                {
+                    _lock_role = "spawned_thread_under_lock";
+                }
                 assert!(shared.shutdown_tx.is_some());
                 let shutdown_tx = shared.shutdown_tx.clone();
 
@@ -450,6 +515,10 @@ impl Spawner {
             shared.num_notify += 1;
             self.inner.condvar.notify_one();
         }
+
+        drop(shared);
+        #[cfg(not(loom))]
+        _lock_timed.finish(_lock_role);
 
         Ok(())
     }
@@ -517,7 +586,11 @@ impl Inner {
                 drop(shared);
                 task.run();
 
+                #[cfg(not(loom))]
+                let _reacquire_start = std::time::Instant::now();
                 shared = self.shared.lock();
+                #[cfg(not(loom))]
+                lock_instr::log_wait("worker_reacquire", _reacquire_start);
             }
 
             // IDLE
