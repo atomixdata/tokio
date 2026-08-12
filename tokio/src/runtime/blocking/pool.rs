@@ -15,12 +15,36 @@ use crate::util::metric_atomics::MetricAtomicUsize;
 // flood the log. Two Instant reads per acquisition otherwise.
 #[cfg(not(loom))]
 mod lock_instr {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    // Rate limit per second rather than a global cap: a steady-state
+    // convoy hum must not exhaust the budget before the event of
+    // interest arrives.
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
     static LINES: AtomicUsize = AtomicUsize::new(0);
-    const MAX_LINES: usize = 20_000;
+    const MAX_LINES_PER_SEC: usize = 60;
     const SLOW_US: u128 = 1_000;
+
+    fn admit(now_s: u64) -> bool {
+        let w = WINDOW.load(Ordering::Relaxed);
+        if w != now_s {
+            if WINDOW
+                .compare_exchange(w, now_s, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                LINES.store(0, Ordering::Relaxed);
+            }
+        }
+        LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES_PER_SEC
+    }
+
+    fn epoch_us() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0)
+    }
 
     pub(super) struct Timed {
         start: Instant,
@@ -44,20 +68,24 @@ mod lock_instr {
             let Some(acq) = self.acquired else { return };
             let wait = acq.duration_since(self.start).as_micros();
             let hold = acq.elapsed().as_micros();
-            if (wait > SLOW_US || hold > SLOW_US)
-                && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES
-            {
-                eprintln!(
-                    "SPAWNER-LOCK role={role} wait_us={wait} hold_us={hold} idle={idle} queue={queue}"
-                );
+            if wait > SLOW_US || hold > SLOW_US {
+                let us = epoch_us();
+                if admit((us / 1_000_000) as u64) {
+                    eprintln!(
+                        "SPAWNER-LOCK ts_us={us} role={role} wait_us={wait} hold_us={hold} idle={idle} queue={queue}"
+                    );
+                }
             }
         }
     }
 
     pub(super) fn log_wait(role: &str, start: Instant) {
         let wait = start.elapsed().as_micros();
-        if wait > SLOW_US && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
-            eprintln!("SPAWNER-LOCK role={role} wait_us={wait} hold_us=0");
+        if wait > SLOW_US {
+            let us = epoch_us();
+            if admit((us / 1_000_000) as u64) {
+                eprintln!("SPAWNER-LOCK ts_us={us} role={role} wait_us={wait} hold_us=0");
+            }
         }
     }
 }
