@@ -40,14 +40,16 @@ mod lock_instr {
         }
 
         /// Call after the guard is dropped.
-        pub(super) fn finish(self, role: &str) {
+        pub(super) fn finish_with(self, role: &str, idle: usize, queue: usize) {
             let Some(acq) = self.acquired else { return };
             let wait = acq.duration_since(self.start).as_micros();
             let hold = acq.elapsed().as_micros();
             if (wait > SLOW_US || hold > SLOW_US)
                 && LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES
             {
-                eprintln!("SPAWNER-LOCK role={role} wait_us={wait} hold_us={hold}");
+                eprintln!(
+                    "SPAWNER-LOCK role={role} wait_us={wait} hold_us={hold} idle={idle} queue={queue}"
+                );
             }
         }
     }
@@ -516,9 +518,15 @@ impl Spawner {
             self.inner.condvar.notify_one();
         }
 
+        #[cfg(not(loom))]
+        let _queue_len = shared.queue.len();
         drop(shared);
         #[cfg(not(loom))]
-        _lock_timed.finish(_lock_role);
+        _lock_timed.finish_with(
+            _lock_role,
+            self.inner.metrics.num_idle_threads(),
+            _queue_len,
+        );
 
         Ok(())
     }
